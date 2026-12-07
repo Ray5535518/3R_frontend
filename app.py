@@ -3,12 +3,17 @@
 from __future__ import annotations
 
 import os
-from typing import Any
+import hashlib
 
 import pandas as pd
 import plotly.express as px
 import requests
 import streamlit as st
+
+from frontend_utils import (
+    SAMPLE_CSV, build_results_dataframe, extract_error_detail,
+    request_predictions, results_csv,
+)
 
 BACKEND_URL = os.getenv("BACKEND_URL", "http://backend:8000").rstrip("/")
 HEALTH_TIMEOUT_SECONDS = 5
@@ -39,38 +44,6 @@ def check_backend_health(backend_url: str) -> tuple[bool, str]:
         return False, "後端 `/health` 回傳格式非有效 JSON。"
 
 
-def extract_error_detail(response: requests.Response) -> str:
-    """Safely extract a readable error detail message from a backend response."""
-    try:
-        payload = response.json()
-        if isinstance(payload, dict) and "detail" in payload:
-            return str(payload["detail"])
-    except ValueError:
-        pass
-    return response.text or f"HTTP {response.status_code}"
-
-
-def build_results_dataframe(predictions: list[dict[str, Any]]) -> pd.DataFrame:
-    """Convert backend prediction payloads into a clean display DataFrame."""
-    rows: list[dict[str, Any]] = []
-    for item in predictions:
-        row: dict[str, Any] = {
-            "row_index": item.get("row_index"),
-            "sepal_length": item.get("sepal_length"),
-            "sepal_width": item.get("sepal_width"),
-            "petal_length": item.get("petal_length"),
-            "petal_width": item.get("petal_width"),
-            "predicted_species": item.get("predicted_species"),
-            "confidence": item.get("confidence"),
-        }
-        probs = item.get("probabilities")
-        if isinstance(probs, dict):
-            for species_name, prob in probs.items():
-                row[f"prob_{species_name}"] = prob
-        rows.append(row)
-    return pd.DataFrame(rows)
-
-
 def render_sidebar(backend_url: str) -> None:
     """Render backend connection information and live health status in the sidebar."""
     with st.sidebar:
@@ -84,7 +57,7 @@ def render_sidebar(backend_url: str) -> None:
         else:
             st.error(message)
 
-        if st.button("重新檢查連線", use_container_width=True):
+        if st.button("重新檢查連線", width="stretch"):
             st.rerun()
 
         st.divider()
@@ -117,7 +90,9 @@ def render_visualizations(results_df: pd.DataFrame) -> None:
         col3.metric("最多預測品種", "N/A")
 
     st.subheader("完整預測結果表格")
-    st.dataframe(results_df, use_container_width=True, hide_index=True)
+    st.dataframe(results_df, width="stretch", hide_index=True)
+    st.download_button("下載預測結果 CSV", results_csv(results_df),
+                       file_name="iris_predictions.csv", mime="text/csv")
 
     st.subheader("視覺化分析")
     chart_col1, chart_col2 = st.columns(2)
@@ -143,7 +118,7 @@ def render_visualizations(results_df: pd.DataFrame) -> None:
             },
         )
         bar_fig.update_layout(showlegend=False)
-        st.plotly_chart(bar_fig, use_container_width=True)
+        st.plotly_chart(bar_fig, width="stretch")
 
     with chart_col2:
         scatter_fig = px.scatter(
@@ -165,7 +140,7 @@ def render_visualizations(results_df: pd.DataFrame) -> None:
                 "predicted_species": "預測品種",
             },
         )
-        st.plotly_chart(scatter_fig, use_container_width=True)
+        st.plotly_chart(scatter_fig, width="stretch")
 
 
 def main() -> None:
@@ -185,6 +160,8 @@ def main() -> None:
         "`iris_test.csv` 或 `iris_test_features.csv`），並點擊「**開始預測**」送交後端 API 推論。"
     )
 
+    st.download_button("下載範例 CSV", SAMPLE_CSV,
+                       file_name="iris_sample.csv", mime="text/csv")
     uploaded_file = st.file_uploader(
         "選擇欲預測的 CSV 檔案",
         type=["csv"],
@@ -202,48 +179,29 @@ def main() -> None:
         disabled=uploaded_file is None,
     )
 
+    file_key = (uploaded_file.name, hashlib.sha256(uploaded_file.getvalue()).hexdigest()) if uploaded_file is not None else None
+    if st.session_state.get("prediction_file") != file_key:
+        st.session_state.pop("prediction_results", None)
+        st.session_state["prediction_file"] = file_key
+
     if predict_clicked and uploaded_file is not None:
+        st.session_state.pop("prediction_results", None)
         with st.spinner("正在呼叫後端 API 進行鳶尾花品種推論..."):
             try:
-                response = requests.post(
-                    f"{BACKEND_URL}/predict",
-                    files={
-                        "file": (
-                            uploaded_file.name,
-                            uploaded_file.getvalue(),
-                            "text/csv",
-                        )
-                    },
-                    timeout=PREDICT_TIMEOUT_SECONDS,
-                )
-            except requests.exceptions.RequestException as exc:
-                st.error(
-                    f"無法連線至後端 API（`{BACKEND_URL}`），"
-                    f"請確認後端服務已啟動且網路設定正確。\n\n詳細資訊：{exc}"
-                )
+                predictions = request_predictions(BACKEND_URL, uploaded_file.name,
+                                                  uploaded_file.getvalue(), PREDICT_TIMEOUT_SECONDS)
+            except (ValueError, requests.exceptions.RequestException) as exc:
+                st.error(str(exc))
                 return
+        if not predictions:
+            st.warning("後端未回傳任何預測結果。")
+            return
+        st.session_state["prediction_results"] = build_results_dataframe(predictions)
 
-        if response.status_code == 200:
-            try:
-                payload = response.json()
-                predictions = payload.get("predictions", [])
-            except ValueError:
-                st.error("後端回傳的預測結果不是有效的 JSON 格式。")
-                return
-
-            if not predictions:
-                st.warning("後端未回傳任何預測結果。")
-                return
-
-            results_df = build_results_dataframe(predictions)
-            st.success(f"預測完成！共取得 {len(results_df)} 筆樣本結果。")
-            render_visualizations(results_df)
-        elif response.status_code == 422:
-            detail = extract_error_detail(response)
-            st.error(f"資料驗證失敗（HTTP 422）：{detail}")
-        else:
-            detail = extract_error_detail(response)
-            st.error(f"後端發生非預期錯誤（HTTP {response.status_code}）：{detail}")
+    if "prediction_results" in st.session_state:
+        results_df = st.session_state["prediction_results"]
+        st.success(f"預測完成！共取得 {len(results_df)} 筆樣本結果。")
+        render_visualizations(results_df)
 
 
 if __name__ == "__main__":
